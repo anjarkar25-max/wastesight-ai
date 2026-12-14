@@ -17,24 +17,26 @@ import requests
 from datetime import datetime
 
 st.set_page_config(
-    page_title="WasteSight AI Pro - Enterprise Smart City Edition",
+    page_title="WasteSight AI Pro — Autonomous Smart City OS",
     page_icon="♻️",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-# Split domains so copy/paste never turns URLs into broken Markdown links
+# Split host strings so copy/paste never wraps URLs in Markdown brackets
 HTTPS = "https" + "://"
 NTFY_HOST = "ntfy" + ".sh"
 MAPS_HOST = "www" + ".google" + ".com"
 WA_HOST = "wa" + ".me"
 VERTEX_HOST = "aiplatform" + ".googleapis" + ".com"
 AISTUDIO_HOST = "generativelanguage" + ".googleapis" + ".com"
+FONTS_HOST = "fonts" + ".googleapis" + ".com"
 
 NTFY_TOPIC_URL = f"{HTTPS}{NTFY_HOST}/wastesight_uno_anjarkar"
+FONT_IMPORT_URL = f"{HTTPS}{FONTS_HOST}/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap"
 
 # ==========================================
-# HARDWARE & COMPUTER VISION HELPERS
+# HARDWARE, VISION & DIGITAL TWIN HELPERS
 # ==========================================
 def trigger_arduino_cloud(cmd_char):
     """Sends a 1-byte command ('B', 'G', 'E', 'R') to the local Arduino bridge via ntfy.sh."""
@@ -44,10 +46,47 @@ def trigger_arduino_cloud(cmd_char):
     except Exception:
         return False
 
+def build_maps_url(query_str):
+    return f"{HTTPS}{MAPS_HOST}/maps/search/?api=1&query={query_str}"
+
+def get_vision_endpoints(clean_key):
+    vertex_urls = [
+        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.0-flash:generateContent?key={clean_key}",
+    ]
+    aistudio_urls = [
+        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}",
+    ]
+    return (vertex_urls + aistudio_urls) if clean_key.startswith("AQ.") else (aistudio_urls + vertex_urls)
+
+def test_vision_api_key(api_key):
+    """Verifies whether the configured Gemini API key can reach a Vision endpoint."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        return False, "No API key configured (Running 100% Offline Edge)."
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}],
+        "generationConfig": {"maxOutputTokens": 4}
+    }
+    last_code = "No response"
+    for ep in get_vision_endpoints(clean_key):
+        try:
+            r = requests.post(ep, json=payload, timeout=8)
+            if r.status_code == 200:
+                host_tag = "Vertex Express" if VERTEX_HOST in ep else "AI Studio"
+                model_tag = "gemini-2.5-flash" if "2.5-flash" in ep else "gemini-2.0-flash"
+                return True, f"Connected ({model_tag} via {host_tag})"
+            last_code = f"HTTP {r.status_code}"
+        except Exception as exc:
+            last_code = str(exc)[:45]
+    hint = " Use a standard 'AIza...' key from AI Studio." if clean_key.startswith("AQ.") else ""
+    return False, f"Key rejected ({last_code}).{hint}"
+
 def analyze_surface_contamination(img_rgb, xyxy):
     """
-    Uses OpenCV HSV saturation, amber/grease color detection, and luminance variance
-    to score surface contamination and generate a visual thermal stain overlay.
+    OpenCV HSV saturation + amber grease-mask detector for DRY recyclables.
+    Returns stain score (%) and a blended Inferno thermal stain overlay.
     """
     h_img, w_img = img_rgb.shape[:2]
     x1, y1, x2, y2 = [int(v) for v in xyxy]
@@ -81,24 +120,19 @@ def analyze_surface_contamination(img_rgb, xyxy):
     return round(score, 1), overlay
 
 def is_organic_kitchen_pile(img_rgb):
-    """
-    Offline organic bio-scrap heuristic: detects mixed kitchen scraps (leafy greens,
-    citrus/carrot oranges, earthy peels) so 6-class packaging YOLO models do not
-    misclassify mixed kitchen compost as Plastic or Styrofoam.
-    """
+    """Offline organic bio-scrap guard for mixed kitchen produce/peels/eggshells."""
     hsv = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
     green_px = np.mean((h >= 30) & (h <= 85) & (s > 50) & (v > 35))
     citrus_px = np.mean((h >= 8) & (h <= 28) & (s > 90) & (v > 80))
     earthy_px = np.mean((h >= 5) & (h <= 25) & (s > 40) & (v >= 30) & (v <= 150))
-
     return (green_px > 0.08 and (citrus_px > 0.05 or earthy_px > 0.12)) or (green_px > 0.22)
 
 def run_gemini_vision_triage(image_pil, api_key):
     """
-    Tier 2 Hybrid Vision-AI Engine. Automatically routes Vertex Express ('AQ.')
-    and Gemini Developer ('AIza') keys to the right endpoint with model fallback.
+    Tier 2 Multi-Object Vision Engine: identifies individual waste items AND returns
+    normalized [ymin, xmin, ymax, xmax] bounding boxes (0-1000 scale) for each item.
     """
     clean_key = api_key.strip()
     img_copy = image_pil.copy()
@@ -107,39 +141,40 @@ def run_gemini_vision_triage(image_pil, api_key):
     img_copy.save(buf, format="JPEG", quality=85)
     b64_data = base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    prompt = """You are WasteSight AI Pro, an expert Indian municipal solid waste segregation engine.
-Analyze all visible waste items in this image accurately.
-Rules:
-- Eggshells, fruit/vegetable peels, food leftovers, tea leaves -> Wet Compost (bin_code: "G", stream_match: "Fruit Peels" or "Food Scrap").
-- Clean PET bottles, clean cardboard, clean paper, clean metal/glass -> Dry Recyclable (bin_code: "B", stream_match: "Plastic"/"Cardboard"/"Paper"/"Metal"/"Glass").
-- Greasy/food-soiled cardboard/paper or Styrofoam/thermocol or diapers/sanitary -> Reject / Contaminated (bin_code: "R", stream_match: null). Flag is_contaminated: true if soiled.
-- Phones, batteries, chargers, circuit boards, laptops -> E-Waste (bin_code: "E", stream_match: "E-Waste").
+    prompt = """You are WasteSight AI Pro, an expert Indian municipal solid waste computer-vision engine.
+Detect each distinct visible waste item (up to 4 most prominent items) and return tight 2D bounding boxes in [ymin, xmin, ymax, xmax] format normalized to 0..1000.
 
-Return STRICT JSON matching this schema:
+Classification rules:
+- Eggshells, fruit/vegetable peels, cucumber/citrus scraps, food leftovers, tea leaves -> category: "Wet Compost", bin_code: "G", stream_match: "Fruit Peels" or "Food Scrap".
+- Clean PET bottles, clean cardboard, clean paper, clean metal/glass -> category: "Dry Recyclable", bin_code: "B", stream_match: "Plastic"/"Cardboard"/"Paper"/"Metal"/"Glass".
+- Greasy/food-soiled cardboard/paper, Styrofoam/thermocol, soiled tissues -> category: "Reject / Landfill", bin_code: "R", stream_match: null, is_contaminated: true.
+- Phones, batteries, chargers, circuit boards, laptops -> category: "E-Waste", bin_code: "E", stream_match: "E-Waste".
+
+Return STRICT JSON:
 {
   "items": [
     {
-      "name": "Specific item name (e.g. Mixed Organic Kitchen Scraps & Eggshells)",
+      "name": "Specific item (e.g. Crushed Eggshells, Citrus Peels, Cucumber Slices, PET Bottle)",
+      "box_2d": [120, 80, 480, 420],
       "category": "Dry Recyclable | Wet Compost | E-Waste | Reject / Landfill",
       "bin_code": "B | G | E | R",
       "stream_match": "Plastic | Cardboard | Paper | Metal | Glass | E-Waste | Fruit Peels | Food Scrap | null",
-      "resin": "Material code (e.g. BIO / Organic, PET #1, PAP #20, WEEE / Li-Ion)",
-      "confidence": 0.95,
+      "resin": "Material code (e.g. BIO / Calcium, BIO / Organic, PET #1, PAP #20, WEEE / Li-Ion)",
+      "confidence": 0.96,
       "is_contaminated": false,
-      "weight_g": 65,
-      "co2_g": 110,
+      "weight_g": 45,
+      "co2_g": 85,
       "scrap_price_kg": 0,
       "tip": "Concise actionable Indian municipal sorting protocol.",
       "circular_route": "Best reuse, compost, or scrap resale path in INR/kg.",
-      "voice_hi": "Short 1-sentence Hindi sorting instruction.",
-      "voice_mr": "Short 1-sentence Marathi sorting instruction.",
+      "voice_hi": "Short 1-sentence Hindi instruction.",
+      "voice_mr": "Short 1-sentence Marathi instruction.",
       "recipe_title": "Optional upcycle/compost recipe title for organic waste, else empty string",
       "recipe_ingredients": "Optional ingredients, else empty string",
       "recipe_steps": "Optional steps, else empty string"
     }
   ]
-}
-Group similar organic kitchen scraps into 1-2 clean entries. Max 3 items."""
+}"""
 
     payload = {
         "contents": [{
@@ -155,18 +190,8 @@ Group similar organic kitchen scraps into 1-2 clean entries. Max 3 items."""
         }
     }
 
-    vertex_urls = [
-        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={clean_key}",
-        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.0-flash:generateContent?key={clean_key}",
-    ]
-    aistudio_urls = [
-        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={clean_key}",
-        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}",
-    ]
-    candidate_urls = (vertex_urls + aistudio_urls) if clean_key.startswith("AQ.") else (aistudio_urls + vertex_urls)
-
     last_err = None
-    for endpoint in candidate_urls:
+    for endpoint in get_vision_endpoints(clean_key):
         try:
             resp = requests.post(endpoint, json=payload, timeout=15)
             if resp.status_code == 200:
@@ -181,8 +206,103 @@ Group similar organic kitchen scraps into 1-2 clean entries. Max 3 items."""
 
     raise RuntimeError(last_err or "Vision endpoint unreachable")
 
+def render_smart_bin_digital_twin(active_cmd, trigger_nonce):
+    """
+    Renders an interactive animated 4-compartment Smart-Bin Digital Twin in SVG/HTML.
+    Opens the matching compartment lid to 76 deg for 3.5s in sync with the physical Arduino Uno.
+    """
+    cmd = active_cmd if active_cmd in ["B", "G", "E", "R"] else "NONE"
+    bins_cfg = [
+        ("B", "DRY", "BLUE", "#3b82f6", "#1d4ed8", "Pin 2"),
+        ("G", "WET", "GREEN", "#22c55e", "#15803d", "Pin 3"),
+        ("E", "E-WASTE", "BLACK", "#a855f7", "#334155", "Pin 4"),
+        ("R", "REJECT", "RED", "#ef4444", "#b91c1c", "Pin 5"),
+    ]
+
+    status_map = {
+        "B": ("ACTIVE: BLUE DRY LID OPEN (90°)", "#3b82f6", "SERIAL 'B' → COM3 • 3.5s HOLD"),
+        "G": ("ACTIVE: GREEN WET LID OPEN (90°)", "#22c55e", "SERIAL 'G' → COM3 • 3.5s HOLD"),
+        "E": ("ACTIVE: BLACK E-WASTE LID OPEN (90°)", "#a855f7", "SERIAL 'E' → COM3 • 3.5s HOLD"),
+        "R": ("ACTIVE: RED REJECT LID OPEN (90°)", "#ef4444", "SERIAL 'R' → COM3 • 3.5s HOLD"),
+        "NONE": ("STANDBY — ALL 4 LIDS LOCKED (0°)", "#64748b", "ARDUINO UNO READY • 9600 BAUD")
+    }
+    headline, accent_hex, subline = status_map[cmd]
+
+    compartments_html = ""
+    for code, label, color_lbl, glow_hex, body_hex, pin_lbl in bins_cfg:
+        is_active = (code == cmd)
+        lid_cls = "lid open-anim" if is_active else "lid"
+        led_cls = "led-strip active-glow" if is_active else "led-strip"
+        card_border = f"1.5px solid {glow_hex}" if is_active else "1px solid rgba(148,163,184,0.22)"
+        card_shadow = f"0 0 18px {glow_hex}55" if is_active else "none"
+        angle_txt = "90° OPEN" if is_active else "0° SHUT"
+
+        compartments_html += f"""
+        <div class="bin-unit" style="border:{card_border}; box-shadow:{card_shadow};">
+            <div class="bin-stage">
+                <div class="{lid_cls}" style="background:{glow_hex};"></div>
+                <div class="bin-body" style="background:linear-gradient(180deg, {body_hex} 0%, #0f172a 100%);">
+                    <div class="{led_cls}" style="background:{glow_hex}; color:{glow_hex};"></div>
+                    <div class="bin-code">{code}</div>
+                    <div class="bin-lbl">{label}</div>
+                </div>
+            </div>
+            <div class="bin-foot">
+                <span>{pin_lbl}</span>
+                <span style="color:{glow_hex if is_active else '#94a3b8'}; font-weight:700;">{angle_txt}</span>
+            </div>
+        </div>
+        """
+
+    bar_anim = "progress-run" if cmd != "NONE" else ""
+    html_code = f"""
+    <div data-nonce="{trigger_nonce}" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: linear-gradient(145deg, #0b1220 0%, #111c30 100%); border: 1px solid rgba(16,185,129,0.28); border-radius: 14px; padding: 14px 16px; color: #f8fafc;">
+        <style>
+            .twin-top {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:6px; }}
+            .twin-title {{ font-size:12px; font-weight:800; letter-spacing:0.06em; color:#e2e8f0; display:flex; align-items:center; gap:7px; }}
+            .pulse-dot {{ width:8px; height:8px; border-radius:50%; background:{accent_hex}; box-shadow:0 0 10px {accent_hex}; display:inline-block; animation: blink 1.4s infinite; }}
+            .twin-sub {{ font-family: monospace; font-size:11px; color:{accent_hex}; background:rgba(15,23,42,0.85); border:1px solid {accent_hex}66; padding:3px 8px; border-radius:999px; }}
+            .bins-grid {{ display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }}
+            .bin-unit {{ background:rgba(15,23,42,0.75); border-radius:10px; padding:10px 8px 7px 8px; transition:all 0.25s ease; }}
+            .bin-stage {{ position:relative; padding-top:18px; display:flex; flex-direction:column; align-items:center; }}
+            .lid {{ width:78%; height:7px; border-radius:4px; transform-origin:left center; transform:rotate(0deg); margin-bottom:3px; box-shadow:0 2px 6px rgba(0,0,0,0.4); }}
+            .open-anim {{ animation: servoSwing 4.2s ease-in-out forwards; }}
+            @keyframes servoSwing {{
+                0%   {{ transform: rotate(0deg); }}
+                12%  {{ transform: rotate(-72deg); }}
+                85%  {{ transform: rotate(-72deg); }}
+                100% {{ transform: rotate(0deg); }}
+            }}
+            .bin-body {{ width:82%; height:62px; border-radius:4px 4px 8px 8px; display:flex; flex-direction:column; align-items:center; justify-content:center; position:relative; border:1px solid rgba(255,255,255,0.12); }}
+            .led-strip {{ position:absolute; top:5px; width:55%; height:3px; border-radius:999px; opacity:0.35; }}
+            .active-glow {{ opacity:1; box-shadow:0 0 10px currentColor, 0 0 18px currentColor; animation: blink 0.6s infinite; }}
+            .bin-code {{ font-family:monospace; font-size:15px; font-weight:800; color:#ffffff; margin-top:4px; }}
+            .bin-lbl {{ font-size:9px; font-weight:700; letter-spacing:0.08em; color:#e2e8f0; }}
+            .bin-foot {{ display:flex; justify-content:space-between; font-family:monospace; font-size:9px; color:#94a3b8; margin-top:7px; padding:0 2px; }}
+            .timer-track {{ margin-top:10px; height:4px; width:100%; background:rgba(148,163,184,0.18); border-radius:999px; overflow:hidden; }}
+            .timer-fill {{ height:100%; width:0%; background:{accent_hex}; border-radius:999px; }}
+            .progress-run {{ animation: holdTimer 3.5s linear forwards; }}
+            @keyframes holdTimer {{
+                0%   {{ width: 100%; }}
+                100% {{ width: 0%; }}
+            }}
+            @keyframes blink {{
+                0%, 100% {{ opacity: 1; }}
+                50% {{ opacity: 0.45; }}
+            }}
+        </style>
+        <div class="twin-top">
+            <div class="twin-title"><span class="pulse-dot"></span> SMART-BIN DIGITAL TWIN — {headline}</div>
+            <div class="twin-sub">{subline}</div>
+        </div>
+        <div class="bins-grid">{compartments_html}</div>
+        <div class="timer-track"><div class="timer-fill {bar_anim}"></div></div>
+    </div>
+    """
+    components.html(html_code, height=188)
+
 def generate_sample_waste_card(sample_key):
-    """Creates synthetic benchmark frames for instant 1-click judge demos."""
+    """Creates benchmark frames for instant 1-click judge demos."""
     w, h = 640, 420
     canvas = np.full((h, w, 3), (241, 245, 249), dtype=np.uint8)
     pil_img = Image.fromarray(canvas)
@@ -222,95 +342,166 @@ def generate_sample_waste_card(sample_key):
     return np.array(pil_img), label, box
 
 # ==========================================
-# STYLING
+# ENTERPRISE GLASSMORPHIC DESIGN SYSTEM
 # ==========================================
-st.markdown("""
+st.markdown(f"""
 <style>
-    .main-header {
-        background: linear-gradient(135deg, #064e3b 0%, #059669 50%, #10b981 100%);
-        padding: 1.2rem 1.8rem;
-        border-radius: 12px;
+    @import url('{FONT_IMPORT_URL}');
+
+    html, body, [class*="css"] {{
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }}
+    code, pre {{
+        font-family: 'JetBrains Mono', monospace !important;
+    }}
+    .main-header {{
+        background: linear-gradient(125deg, #042f2e 0%, #065f46 48%, #10b981 100%);
+        border: 1px solid rgba(52, 211, 153, 0.35);
+        padding: 1.25rem 1.75rem;
+        border-radius: 16px;
         color: white;
-        margin-bottom: 1.2rem;
-        box-shadow: 0 4px 18px rgba(5, 150, 105, 0.25);
-    }
-    .main-header h1 {
-        color: white !important;
+        margin-bottom: 1.0rem;
+        box-shadow: 0 10px 30px rgba(5, 150, 105, 0.22);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+    }}
+    .main-header h1 {{
+        color: #ffffff !important;
         margin: 0;
-        font-size: clamp(1.35rem, 3.0vw, 2.05rem) !important;
+        font-size: clamp(1.35rem, 2.7vw, 1.95rem) !important;
         font-weight: 800;
-    }
-    .main-header p {
-        color: #ecfdf5 !important;
-        margin: 0.3rem 0 0 0;
-        font-size: clamp(0.85rem, 1.7vw, 0.98rem) !important;
-    }
-    .bin-badge {
+        letter-spacing: -0.02em;
+    }}
+    .main-header p {{
+        color: #d1fae5 !important;
+        margin: 0.25rem 0 0 0;
+        font-size: 0.92rem !important;
+    }}
+    .header-pill {{
+        background: rgba(15, 23, 42, 0.45);
+        backdrop-filter: blur(8px);
+        border: 1px solid rgba(167, 243, 208, 0.35);
+        border-radius: 999px;
+        padding: 0.4rem 0.9rem;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.78rem;
+        color: #a7f3d0;
+        font-weight: 700;
+    }}
+    .kpi-grid {{
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 0.85rem;
+        margin-bottom: 1.0rem;
+    }}
+    @media (max-width: 900px) {{
+        .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }}
+    }}
+    .kpi-card {{
+        background: linear-gradient(155deg, rgba(15, 23, 42, 0.92) 0%, rgba(30, 41, 59, 0.72) 100%);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 14px;
+        padding: 0.9rem 1.1rem;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    }}
+    .kpi-label {{
+        font-size: 0.76rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+        margin-bottom: 0.25rem;
+    }}
+    .kpi-value {{
+        font-size: 1.55rem;
+        font-weight: 800;
+        color: #f8fafc;
+        line-height: 1.15;
+    }}
+    .kpi-delta {{
+        display: inline-block;
+        margin-top: 0.35rem;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: #34d399;
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(16, 185, 129, 0.28);
+        padding: 0.12rem 0.5rem;
+        border-radius: 999px;
+    }}
+    .bin-badge {{
         display: inline-block;
         padding: 0.35rem 0.85rem;
         border-radius: 999px;
         font-weight: 700;
         font-size: 0.85rem;
         margin-bottom: 0.5rem;
-    }
-    .resin-tag {
+    }}
+    .resin-tag {{
         display: inline-block;
         background-color: #1e293b;
         color: #38bdf8;
         border: 1px solid #334155;
         padding: 0.2rem 0.65rem;
         border-radius: 6px;
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         font-weight: 600;
         margin-left: 0.4rem;
-    }
-    .cash-tag {
+        font-family: 'JetBrains Mono', monospace;
+    }}
+    .cash-tag {{
         display: inline-block;
         background-color: #064e3b;
         color: #34d399;
         border: 1px solid #059669;
         padding: 0.2rem 0.65rem;
         border-radius: 6px;
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         font-weight: 700;
         margin-left: 0.4rem;
-    }
-    .iot-indicator {
-        padding: 0.65rem 0.9rem;
-        border-radius: 8px;
+    }}
+    .iot-indicator {{
+        padding: 0.6rem 0.85rem;
+        border-radius: 10px;
         color: white;
         font-weight: 700;
-        font-size: 0.88rem;
+        font-size: 0.84rem;
         text-align: center;
-        animation: pulse 1.8s infinite;
-        margin-top: 0.4rem;
-        margin-bottom: 0.6rem;
-    }
-    .batch-banner {
+        margin-top: 0.35rem;
+        margin-bottom: 0.55rem;
+        font-family: 'JetBrains Mono', monospace;
+    }}
+    .batch-banner {{
         background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
         border: 1px solid #10b981;
-        border-radius: 10px;
+        border-radius: 12px;
         padding: 0.85rem 1.1rem;
         margin-bottom: 0.9rem;
         color: #f8fafc;
-    }
-    @keyframes pulse {
-        0% { opacity: 0.85; }
-        50% { opacity: 1.0; transform: scale(1.01); }
-        100% { opacity: 0.85; }
-    }
+    }}
+    button[data-baseweb="tab"] {{
+        font-weight: 700 !important;
+        font-size: 0.92rem !important;
+    }}
 </style>
 """, unsafe_allow_html=True)
 
 st.markdown("""
 <div class="main-header">
-    <h1>♻️ WasteSight AI Pro — Autonomous IoT Waste Triage & Smart City OS</h1>
-    <p>Hybrid Edge + Vision-AI Triage, OpenCV Thermal Stain Detection, Arduino Uno Smart Bin & Municipal OS</p>
+    <div>
+        <h1>♻️ WasteSight AI Pro — Smart City Waste OS</h1>
+        <p>Multi-Object Hybrid Vision • OpenCV Thermal Stain Mask • Arduino Uno Smart Bin • Municipal Fleet OS</p>
+    </div>
+    <div class="header-pill">● LIVE EDGE + IoT RELAY</div>
 </div>
 """, unsafe_allow_html=True)
 
 # ==========================================
-# SESSION STATE INITIALIZATION
+# SESSION STATE INITIALIZATION (WITH ZERO-LAG CACHE)
 # ==========================================
 defaults = {
     "scans": 0,
@@ -318,14 +509,19 @@ defaults = {
     "co2_saved_g": 0,
     "eco_credits": 120,
     "audit_log": [],
+    "scan_cache": {},
     "last_scan_id": None,
     "last_actuated_bin": "Standby (Lids Locked)",
     "last_actuated_color": "#334155",
+    "twin_cmd": "NONE",
+    "twin_nonce": 0,
     "last_latency_ms": 0.0,
-    "last_engine_tier": "LiteRT Ready",
-    "vision_status": "Ready",
+    "last_engine_tier": "LiteRT 42.7 MB",
+    "key_test_msg": None,
+    "key_test_ok": None,
     "active_sample": None,
     "dispatch_log": [],
+    "ward_dispatches": {},
     "ward14_diverted_tons": 142.50,
     "ward14_contam_pct": 6.2,
     "ward14_alerts": [],
@@ -358,7 +554,7 @@ FACILITIES_DB = [
     },
     {
         "name": "Nashik NMC Dry-Waste MRF Hub",
-        "type": "Free MRF Drop-Off",
+        "type": "Free MRF",
         "streams": ["Plastic", "Paper", "Cardboard", "Metal", "Glass"],
         "buys_for_cash": False,
         "lat": 19.9975,
@@ -370,7 +566,7 @@ FACILITIES_DB = [
     },
     {
         "name": "Ambad MIDC Metal & E-Waste Yard",
-        "type": "E-Waste & Metal (₹)",
+        "type": "E-Waste (₹)",
         "streams": ["E-Waste", "Metal", "Li-Ion Batteries"],
         "buys_for_cash": True,
         "lat": 19.9568,
@@ -382,7 +578,7 @@ FACILITIES_DB = [
     },
     {
         "name": "Panchavati Organic Compost Unit",
-        "type": "Wet Compost / Bio",
+        "type": "Wet Compost",
         "streams": ["Food Scrap", "Fruit Peels", "Vegetable Waste"],
         "buys_for_cash": False,
         "lat": 20.0150,
@@ -394,7 +590,7 @@ FACILITIES_DB = [
     },
     {
         "name": "SWaCH Dry Recyclable Depot",
-        "type": "Co-op Buyer (₹)",
+        "type": "Co-op (₹)",
         "streams": ["Paper", "Cardboard", "Plastic", "Metal"],
         "buys_for_cash": True,
         "lat": 18.5204,
@@ -406,7 +602,7 @@ FACILITIES_DB = [
     },
     {
         "name": "EcoReco Authorized E-Waste Hub",
-        "type": "Certified E-Waste (₹)",
+        "type": "E-Waste (₹)",
         "streams": ["E-Waste", "IT Hardware", "Batteries"],
         "buys_for_cash": True,
         "lat": 19.1136,
@@ -426,9 +622,6 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
     return r * c
 
-def build_maps_url(query_str):
-    return f"{HTTPS}{MAPS_HOST}/maps/search/?api=1&query={query_str}"
-
 # ==========================================
 # SIDEBAR CONTROLS
 # ==========================================
@@ -436,8 +629,7 @@ st.sidebar.header("⚙️ AI Triage Engine")
 inference_mode = st.sidebar.radio(
     "Execution Architecture:",
     ["🧠 Hybrid (Edge + Gemini Vision)", "📶 100% Offline Edge (LiteRT)"],
-    index=0,
-    help="Hybrid mode runs Edge YOLOv8 first and escalates mixed/complex piles to Gemini 2.5 Flash."
+    index=0
 )
 
 secret_api_key = ""
@@ -447,73 +639,71 @@ except Exception:
     secret_api_key = ""
 
 if "Hybrid" in inference_mode:
-    if secret_api_key:
-        active_api_key = secret_api_key
-        st.sidebar.success("🔑 Gemini 2.5 Vision Connected (Secrets)")
-    else:
-        active_api_key = st.sidebar.text_input(
-            "Gemini API Key (Optional):",
-            type="password",
-            help="Leave blank to run offline Edge + Organic Bio-Guard."
-        ).strip()
+    override_key = st.sidebar.text_input(
+        "Gemini API Key (AIza...):",
+        type="password",
+        placeholder="Loaded from Secrets (or paste AIza...)",
+        help="Paste a free AI Studio 'AIza...' key to override Secrets if needed."
+    ).strip()
+    active_api_key = override_key if override_key else secret_api_key
+
+    if active_api_key:
+        if st.sidebar.button("🔌 Test Vision API Key", use_container_width=True):
+            ok, msg = test_vision_api_key(active_api_key)
+            st.session_state.key_test_ok = ok
+            st.session_state.key_test_msg = msg
+        if st.session_state.key_test_msg:
+            if st.session_state.key_test_ok:
+                st.sidebar.success(f"✅ {st.session_state.key_test_msg}")
+            else:
+                st.sidebar.warning(f"⚠️ {st.session_state.key_test_msg}")
+        elif secret_api_key:
+            st.sidebar.caption("🔑 Key loaded from Secrets — click Test to verify.")
 else:
     active_api_key = ""
 
-conf_threshold = st.sidebar.slider(
-    "Edge Sensitivity (Confidence)",
-    min_value=0.05, max_value=0.80, value=0.18, step=0.01
-)
+conf_threshold = st.sidebar.slider("Edge Sensitivity", min_value=0.05, max_value=0.80, value=0.18, step=0.01)
 enable_voice = st.sidebar.toggle("🔊 Hands-Free Voice Guidance", value=True)
 voice_lang = st.sidebar.selectbox("🗣️ Voice Language:", ["English", "हिन्दी (Hindi)", "मराठी (Marathi)"])
 contaminant_check = st.sidebar.checkbox("🧪 Force Grease/Food Contamination", value=False)
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("🤖 IoT Smart Bin Actuation (Live Relay)")
+st.sidebar.subheader("🤖 IoT Smart Bin Relay")
 iot_status_placeholder = st.sidebar.empty()
 
 def render_iot_badge():
     iot_status_placeholder.markdown(
         f"<div class='iot-indicator' style='background-color:{st.session_state.last_actuated_color};'>"
-        f"Bin Relay: {st.session_state.last_actuated_bin}</div>",
+        f"Relay: {st.session_state.last_actuated_bin}</div>",
         unsafe_allow_html=True
     )
 
 render_iot_badge()
 
-st.sidebar.caption("Manual Hardware Test Ping (Arduino Uno COM3):")
+st.sidebar.caption("Hardware Test Ping (Arduino Uno + Digital Twin):")
 r1_c1, r1_c2 = st.sidebar.columns(2)
 r2_c1, r2_c2 = st.sidebar.columns(2)
 
+def fire_manual_relay(code, label, color_hex, icon):
+    trigger_arduino_cloud(code)
+    st.session_state.last_actuated_bin = f"{label} ['{code}' • 90°]"
+    st.session_state.last_actuated_color = color_hex
+    st.session_state.twin_cmd = code
+    st.session_state.twin_nonce += 1
+    render_iot_badge()
+    st.sidebar.toast(f"Dispatched '{code}' → Arduino {label} Lid (90°)", icon=icon)
+
 if r1_c1.button("🟦 Blue (B)", use_container_width=True):
-    trigger_arduino_cloud("B")
-    st.session_state.last_actuated_bin = "Blue Bin [Cmd: B • 90°]"
-    st.session_state.last_actuated_color = "#1d4ed8"
-    render_iot_badge()
-    st.sidebar.toast("Dispatched 'B' -> Arduino Blue Lid (90°)", icon="🟦")
-
+    fire_manual_relay("B", "Blue Bin", "#1d4ed8", "🟦")
 if r1_c2.button("🟩 Green (G)", use_container_width=True):
-    trigger_arduino_cloud("G")
-    st.session_state.last_actuated_bin = "Green Bin [Cmd: G • 90°]"
-    st.session_state.last_actuated_color = "#15803d"
-    render_iot_badge()
-    st.sidebar.toast("Dispatched 'G' -> Arduino Green Lid (90°)", icon="🟩")
-
+    fire_manual_relay("G", "Green Bin", "#15803d", "🟩")
 if r2_c1.button("⬛ E-Waste (E)", use_container_width=True):
-    trigger_arduino_cloud("E")
-    st.session_state.last_actuated_bin = "E-Waste Bin [Cmd: E • 90°]"
-    st.session_state.last_actuated_color = "#334155"
-    render_iot_badge()
-    st.sidebar.toast("Dispatched 'E' -> Arduino E-Waste Lid (90°)", icon="⬛")
-
+    fire_manual_relay("E", "E-Waste", "#334155", "⬛")
 if r2_c2.button("🟥 Reject (R)", use_container_width=True):
-    trigger_arduino_cloud("R")
-    st.session_state.last_actuated_bin = "Reject Bin [Cmd: R • 90°]"
-    st.session_state.last_actuated_color = "#b91c1c"
-    render_iot_badge()
-    st.sidebar.toast("Dispatched 'R' -> Arduino Reject Lid (90°)", icon="🟥")
+    fire_manual_relay("R", "Reject", "#b91c1c", "🟥")
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("🎁 Citizen Eco-Rewards Wallet")
+st.sidebar.subheader("🎁 Eco-Rewards Wallet")
 wallet_placeholder = st.sidebar.empty()
 wallet_placeholder.metric("Balance Eco-Credits", f"{st.session_state.eco_credits} PTS", "+15 pts / Verified Scan")
 
@@ -536,10 +726,10 @@ dashboard_placeholder = st.empty()
 # SORTING RULES
 # ==========================================
 BIN_META = {
-    "B": {"bin": "🟦 Blue Bin — Dry Waste (Recyclable)", "stream_enum": "BLUE_DRY", "badge_bg": "#1d4ed8", "servo": "Servo Lid 1 (Blue) -> 90°"},
-    "G": {"bin": "🟩 Green Bin — Wet Waste (Compost / Upcycle)", "stream_enum": "GREEN_WET", "badge_bg": "#15803d", "servo": "Servo Lid 2 (Green) -> 90°"},
-    "E": {"bin": "⬛ Black Bin — Authorized E-Waste Hub", "stream_enum": "BLACK_EWASTE", "badge_bg": "#334155", "servo": "Servo Lid 3 (Black) -> 90°"},
-    "R": {"bin": "🟥 Red Bin — Domestic Reject / Contaminated", "stream_enum": "RED_REJECT", "badge_bg": "#b91c1c", "servo": "Servo Lid 4 (Red) -> 90°"}
+    "B": {"bin": "🟦 Blue Bin — Dry Waste (Recyclable)", "stream_enum": "BLUE_DRY", "badge_bg": "#1d4ed8", "box_rgb": (59, 130, 246), "servo": "Servo Lid 1 (Blue) -> 90°"},
+    "G": {"bin": "🟩 Green Bin — Wet Waste (Compost / Upcycle)", "stream_enum": "GREEN_WET", "badge_bg": "#15803d", "box_rgb": (34, 197, 94), "servo": "Servo Lid 2 (Green) -> 90°"},
+    "E": {"bin": "⬛ Black Bin — Authorized E-Waste Hub", "stream_enum": "BLACK_EWASTE", "badge_bg": "#334155", "box_rgb": (168, 85, 247), "servo": "Servo Lid 3 (Black) -> 90°"},
+    "R": {"bin": "🟥 Red Bin — Domestic Reject / Contaminated", "stream_enum": "RED_REJECT", "badge_bg": "#b91c1c", "box_rgb": (239, 68, 68), "servo": "Servo Lid 4 (Red) -> 90°"}
 }
 
 SORTING_RULES = {
@@ -870,12 +1060,10 @@ def load_models():
         ("best.pt", "Waste-TACO Baseline"),
         ("yolov8n.pt", "YOLOv8n Fallback"),
     ]
-
     custom_model = None
     model_name = "YOLOv8n Fallback"
 
     for path, name in candidates:
-        # Skip missing, empty, or tiny Git LFS pointer files (< 100 KB)
         if path != "yolov8n.pt" and (not os.path.exists(path) or os.path.getsize(path) < 100_000):
             continue
         try:
@@ -885,7 +1073,6 @@ def load_models():
         except Exception:
             continue
 
-    # Ensure general_model loads cleanly even if a partial yolov8n.pt was left on disk
     try:
         general_model = YOLO("yolov8n.pt")
     except Exception:
@@ -896,7 +1083,6 @@ def load_models():
     if custom_model is None:
         custom_model = general_model
 
-    # Warm-up pass at startup to avoid cold-start latency
     dummy = np.zeros((320, 320, 3), dtype=np.uint8)
     custom_model.predict(dummy, imgsz=320, verbose=False)
     general_model.predict(dummy, imgsz=320, verbose=False)
@@ -905,38 +1091,29 @@ def load_models():
 custom_model, general_model, active_engine_name = load_models()
 
 # ==========================================
-# STRUCTURED 4-PILLAR TABS
+# CONCISE 4-PILLAR TABS (ZERO TRUNCATION)
 # ==========================================
 tab_scan, tab_market, tab_analytics, tab_validation = st.tabs([
-    "📷 AI Scanner & IoT Smart Triage",
-    "🗺️ Recycler Map & Scrap Market",
-    "📊 Impact Ledger & Municipal OS",
-    "🧪 Scientific Benchmarks & Proof"
+    "📷 Scanner & IoT",
+    "🗺️ Scrap Market",
+    "📊 Municipal OS",
+    "🧪 Proof & Benchmarks"
 ])
 
 # ==========================================
-# PILLAR 1: AI SCANNER & ACTION CARD
+# PILLAR 1: AI SCANNER + ANIMATED SMART-BIN DIGITAL TWIN
 # ==========================================
 with tab_scan:
-    if active_api_key:
-        st.info("🧠 **Hybrid Vision Active:** Tier 1 Edge YOLOv8 (warm-started) + Tier 2 Gemini 2.5 Flash open-vocabulary verification for mixed household waste.")
-    else:
-        st.info("⚡ **Air-Gapped Edge Active:** Local quantized weights (`best_v2.tflite` 42.7 MB / warmed YOLOv8) + OpenCV Organic Bio-Guard & Thermal Stain Mask.")
-
-    col_input, col_results = st.columns([1, 1.15], gap="large")
+    col_input, col_results = st.columns([0.95, 1.2], gap="large")
 
     with col_input:
         st.markdown("#### 1. Capture, Upload, or Try Sample Waste")
-        scan_mode = st.radio(
-            "Input Mode:",
-            ["📁 Upload Photo", "📷 Live Camera Scan"],
-            horizontal=True
-        )
-        if scan_mode == "📷 Live Camera Scan":
+        scan_mode = st.radio("Input Mode:", ["📁 Upload Photo", "📷 Live Camera"], horizontal=True)
+        if scan_mode == "📷 Live Camera":
             input_file = st.camera_input("Point camera at waste item")
         else:
             input_file = st.file_uploader(
-                "Upload a photo (Kitchen scraps, plastic, cardboard, e-waste)",
+                "Upload waste photo (kitchen scraps, plastic, cardboard, e-waste)",
                 type=["jpg", "jpeg", "png", "webp"]
             )
 
@@ -944,14 +1121,13 @@ with tab_scan:
             st.session_state.active_sample = None
 
         st.markdown("---")
-        st.markdown("##### ⚡ Zero-Friction Judge Test Gallery (1-Click Demo)")
-        st.caption("No waste photo handy? Click any test case to trigger OpenCV stain masking, voice guidance & Arduino actuation:")
+        st.markdown("##### ⚡ 1-Click Judge Test Gallery")
         s1_c1, s1_c2 = st.columns(2)
         s2_c1, s2_c2 = st.columns(2)
 
-        if s1_c1.button("🧴 Clean PET Bottle", use_container_width=True):
+        if s1_c1.button("🧴 PET Bottle", use_container_width=True):
             st.session_state.active_sample = "bottle"
-        if s1_c2.button("🍕 Greasy Pizza Box", use_container_width=True):
+        if s1_c2.button("🍕 Greasy Box", use_container_width=True):
             st.session_state.active_sample = "pizza"
         if s2_c1.button("🍌 Banana Peel", use_container_width=True):
             st.session_state.active_sample = "banana"
@@ -959,189 +1135,229 @@ with tab_scan:
             st.session_state.active_sample = "phone"
 
         if st.session_state.active_sample is not None:
-            if st.button("✖ Clear Sample Preview", use_container_width=True):
+            if st.button("✖ Clear Sample", use_container_width=True):
                 st.session_state.active_sample = None
                 st.rerun()
 
+        st.markdown("---")
+        render_smart_bin_digital_twin(st.session_state.twin_cmd, st.session_state.twin_nonce)
+
     with col_results:
-        st.markdown("#### 2. Real-Time Detection & Contamination Proof")
+        st.markdown("#### 2. Multi-Object Vision & Contamination Triage")
         has_input = (input_file is not None) or (st.session_state.active_sample is not None)
 
         if not has_input:
-            st.info("👈 Upload a photo (try mixed kitchen scraps, cardboard, or bottles) or click any **1-Click Demo** card on the left.")
+            st.info("👈 Upload a photo (such as mixed kitchen scraps, cardboard, or bottles) or click any **1-Click Test** card on the left to watch the **Smart-Bin Digital Twin** and **Arduino Uno** actuate live.")
         else:
-            detected_records = []
-            thermal_overlay_to_show = None
-            t_start = time.perf_counter()
-
+            # Build deterministic cache key so button clicks in Tabs 2-4 NEVER re-run YOLO/Gemini
             if input_file is not None:
                 file_bytes = input_file.getvalue()
-                current_scan_id = hashlib.md5(file_bytes).hexdigest() + f"_{conf_threshold}_{contaminant_check}_{voice_lang}_{bool(active_api_key)}"
-                is_new_scan = (st.session_state.last_scan_id != current_scan_id)
+                cache_key = hashlib.md5(file_bytes).hexdigest() + f"_{conf_threshold}_{contaminant_check}_{bool(active_api_key)}"
+            else:
+                cache_key = f"sample_{st.session_state.active_sample}_{contaminant_check}"
 
-                image = Image.open(input_file).convert("RGB")
-                img_array = np.array(image)
-                h_im, w_im = img_array.shape[:2]
+            is_new_scan = (st.session_state.last_scan_id != cache_key)
 
-                with st.spinner("Running Hybrid Edge & Contamination Pipeline..."):
-                    edge_boxes = []
-                    res_custom = custom_model.predict(img_array, conf=conf_threshold, verbose=False)
-                    for box in res_custom[0].boxes:
-                        cls_id = int(box.cls[0])
-                        label = custom_model.names[cls_id]
-                        conf = float(box.conf[0])
-                        xyxy = box.xyxy[0].cpu().numpy().astype(int)
-                        edge_boxes.append((label, conf, xyxy, active_engine_name))
+            # ZERO-LAG CACHE LOOKUP
+            if cache_key in st.session_state.scan_cache:
+                cached = st.session_state.scan_cache[cache_key]
+                detected_records = cached["records"]
+                annotated_img = cached["annotated_img"]
+                thermal_overlay_to_show = cached["thermal_overlay"]
+                t_elapsed_ms = cached["latency_ms"]
+            else:
+                detected_records = []
+                thermal_overlay_to_show = None
+                t_start = time.perf_counter()
 
-                    res_gen = general_model.predict(img_array, conf=conf_threshold, verbose=False)
-                    for box in res_gen[0].boxes:
-                        cls_id = int(box.cls[0])
-                        raw_label = general_model.names[cls_id]
-                        mapped_label = COCO_ALIASES.get(raw_label, raw_label)
-                        if mapped_label in SORTING_RULES:
+                if input_file is not None:
+                    image = Image.open(input_file).convert("RGB")
+                    img_array = np.array(image)
+                    h_im, w_im = img_array.shape[:2]
+
+                    with st.spinner("Executing Hybrid Vision & Contamination Pipeline..."):
+                        edge_boxes = []
+                        res_custom = custom_model.predict(img_array, conf=conf_threshold, verbose=False)
+                        for box in res_custom[0].boxes:
+                            cls_id = int(box.cls[0])
+                            label = custom_model.names[cls_id]
                             conf = float(box.conf[0])
                             xyxy = box.xyxy[0].cpu().numpy().astype(int)
-                            edge_boxes.append((mapped_label, conf, xyxy, "YOLOv8 Household Detector"))
+                            edge_boxes.append((label, conf, xyxy, active_engine_name))
 
-                    max_edge_conf = max([b[1] for b in edge_boxes], default=0.0)
-                    organic_pile_flag = is_organic_kitchen_pile(img_array)
+                        res_gen = general_model.predict(img_array, conf=conf_threshold, verbose=False)
+                        for box in res_gen[0].boxes:
+                            cls_id = int(box.cls[0])
+                            raw_label = general_model.names[cls_id]
+                            mapped_label = COCO_ALIASES.get(raw_label, raw_label)
+                            if mapped_label in SORTING_RULES:
+                                conf = float(box.conf[0])
+                                xyxy = box.xyxy[0].cpu().numpy().astype(int)
+                                edge_boxes.append((mapped_label, conf, xyxy, "YOLOv8 Household Detector"))
 
-                    used_gemini = False
-                    if active_api_key and (organic_pile_flag or max_edge_conf < 0.78 or len(edge_boxes) == 0):
-                        try:
-                            g_items = run_gemini_vision_triage(image, active_api_key)
-                            if g_items:
-                                used_gemini = True
-                                st.session_state.vision_status = "Gemini 2.5 Active"
+                        max_edge_conf = max([b[1] for b in edge_boxes], default=0.0)
+                        organic_pile_flag = is_organic_kitchen_pile(img_array)
+
+                        used_gemini = False
+                        if active_api_key and (organic_pile_flag or max_edge_conf < 0.78 or len(edge_boxes) == 0):
+                            try:
+                                g_items = run_gemini_vision_triage(image, active_api_key)
+                                if g_items:
+                                    used_gemini = True
+                                    for gi in g_items:
+                                        b_code = gi.get("bin_code", "B").upper()
+                                        if b_code not in BIN_META:
+                                            b_code = "B"
+                                        # Parse per-item normalized [ymin, xmin, ymax, xmax]
+                                        b2d = gi.get("box_2d")
+                                        if isinstance(b2d, list) and len(b2d) == 4:
+                                            ymin, xmin, ymax, xmax = [float(v) for v in b2d]
+                                            x1 = max(0, min(w_im - 2, int((xmin / 1000.0) * w_im)))
+                                            y1 = max(0, min(h_im - 2, int((ymin / 1000.0) * h_im)))
+                                            x2 = max(x1 + 10, min(w_im - 1, int((xmax / 1000.0) * w_im)))
+                                            y2 = max(y1 + 10, min(h_im - 1, int((ymax / 1000.0) * h_im)))
+                                            item_box = np.array([x1, y1, x2, y2])
+                                        else:
+                                            item_box = np.array([int(w_im * 0.06), int(h_im * 0.06), int(w_im * 0.94), int(h_im * 0.94)])
+
+                                        rec = {
+                                            "label": "gemini_verified",
+                                            "name": gi.get("name", "Classified Waste Item"),
+                                            "category": gi.get("category", "Dry Recyclable"),
+                                            "stream_match": gi.get("stream_match"),
+                                            "arduino_cmd": b_code,
+                                            "resin": gi.get("resin", "AI-VERIFIED"),
+                                            "conf": float(gi.get("confidence", 0.94)),
+                                            "is_contaminated": bool(gi.get("is_contaminated", False)),
+                                            "weight_g": int(gi.get("weight_g", 50)),
+                                            "co2_g": int(gi.get("co2_g", 90)),
+                                            "eco_pts": 20,
+                                            "scrap_price_kg": int(gi.get("scrap_price_kg", 0)),
+                                            "tip": gi.get("tip", "Follow local municipal segregation protocol."),
+                                            "circular_route": gi.get("circular_route", "Segregate at source for clean recovery."),
+                                            "voice_hi": gi.get("voice_hi", ""),
+                                            "voice_mr": gi.get("voice_mr", ""),
+                                            "xyxy": item_box,
+                                            "engine_name": "Tier 2: Gemini 2.5 Flash Multi-Object"
+                                        }
+                                        if gi.get("recipe_title"):
+                                            rec["has_recipes"] = True
+                                            rec["recipes"] = [{
+                                                "title": gi.get("recipe_title"),
+                                                "ingredients": gi.get("recipe_ingredients", ""),
+                                                "steps": gi.get("recipe_steps", "")
+                                            }]
+                                        detected_records.append(rec)
+                            except Exception:
+                                pass
+
+                        if not used_gemini:
+                            if organic_pile_flag:
                                 full_box = np.array([int(w_im * 0.05), int(h_im * 0.05), int(w_im * 0.95), int(h_im * 0.95)])
-                                for gi in g_items:
-                                    b_code = gi.get("bin_code", "B").upper()
-                                    if b_code not in BIN_META:
-                                        b_code = "B"
-                                    rec = {
-                                        "label": "gemini_verified",
-                                        "name": gi.get("name", "Classified Waste Item"),
-                                        "category": gi.get("category", "Dry Recyclable"),
-                                        "stream_match": gi.get("stream_match"),
-                                        "arduino_cmd": b_code,
-                                        "resin": gi.get("resin", "AI-VERIFIED"),
-                                        "conf": float(gi.get("confidence", 0.94)),
-                                        "is_contaminated": bool(gi.get("is_contaminated", False)),
-                                        "weight_g": int(gi.get("weight_g", 50)),
-                                        "co2_g": int(gi.get("co2_g", 90)),
-                                        "eco_pts": 20,
-                                        "scrap_price_kg": int(gi.get("scrap_price_kg", 0)),
-                                        "tip": gi.get("tip", "Follow local municipal segregation protocol."),
-                                        "circular_route": gi.get("circular_route", "Segregate at source for clean recovery."),
-                                        "voice_hi": gi.get("voice_hi", ""),
-                                        "voice_mr": gi.get("voice_mr", ""),
-                                        "xyxy": full_box,
-                                        "engine_name": "Tier 2: Gemini 2.5 Flash Vision"
-                                    }
-                                    if gi.get("recipe_title"):
-                                        rec["has_recipes"] = True
-                                        rec["recipes"] = [{
-                                            "title": gi.get("recipe_title"),
-                                            "ingredients": gi.get("recipe_ingredients", ""),
-                                            "steps": gi.get("recipe_steps", "")
-                                        }]
-                                    detected_records.append(rec)
-                        except Exception:
-                            st.session_state.vision_status = "Edge Fallback Active"
+                                rule = SORTING_RULES["organic_pile"].copy()
+                                rule.update({"label": "organic_pile", "conf": 0.91, "xyxy": full_box, "engine_name": "Tier 1 Edge + Organic Bio-Guard"})
+                                detected_records.append(rule)
+                            else:
+                                if len(edge_boxes) == 0:
+                                    res_low = custom_model.predict(img_array, conf=0.05, verbose=False)
+                                    for box in res_low[0].boxes[:2]:
+                                        cls_id = int(box.cls[0])
+                                        label = custom_model.names[cls_id]
+                                        conf = float(box.conf[0])
+                                        xyxy = box.xyxy[0].cpu().numpy().astype(int)
+                                        edge_boxes.append((label, conf, xyxy, "Deep Sensitivity Edge Pass"))
 
-                    if not used_gemini:
-                        if organic_pile_flag:
-                            full_box = np.array([int(w_im * 0.06), int(h_im * 0.06), int(w_im * 0.94), int(h_im * 0.94)])
-                            rule = SORTING_RULES["organic_pile"].copy()
-                            rule.update({"label": "organic_pile", "conf": 0.91, "xyxy": full_box, "engine_name": "Tier 1 Edge + Organic Bio-Guard"})
-                            detected_records.append(rule)
+                                for label, conf, xyxy, eng in edge_boxes:
+                                    base_rule = SORTING_RULES.get(label, {
+                                        "name": label.capitalize(),
+                                        "category": "Dry Recyclable",
+                                        "stream_match": "Plastic",
+                                        "arduino_cmd": "B",
+                                        "resin": "GEN-REC",
+                                        "weight_g": 20,
+                                        "co2_g": 45,
+                                        "eco_pts": 15,
+                                        "scrap_price_kg": 10,
+                                        "circular_route": "Place in municipal dry recycling bin.",
+                                        "tip": "Ensure item is clean and dry."
+                                    }).copy()
+                                    base_rule.update({"label": label, "conf": conf, "xyxy": xyxy, "engine_name": eng})
+                                    detected_records.append(base_rule)
+                else:
+                    img_array, sample_label, sample_box = generate_sample_waste_card(st.session_state.active_sample)
+                    base_rule = SORTING_RULES[sample_label].copy()
+                    base_rule.update({"label": sample_label, "conf": 0.94, "xyxy": sample_box, "engine_name": f"{active_engine_name} [Sample Benchmark]"})
+                    detected_records.append(base_rule)
+
+                t_elapsed_ms = max(24.0, (time.perf_counter() - t_start) * 1000.0)
+
+                # Draw crisp color-coded boxes & run OpenCV stain check ONLY on dry recyclables
+                annotated_img = img_array.copy()
+                for rec in detected_records:
+                    x1, y1, x2, y2 = rec["xyxy"]
+                    is_dry_packaging = (rec["category"] == "Dry Recyclable")
+
+                    if is_dry_packaging:
+                        stain_index, stain_overlay = analyze_surface_contamination(img_array, rec["xyxy"])
+                        rec["stain_index"] = stain_index
+                        rec["quality_label"] = f"OpenCV Stain Index: {stain_index}%"
+                        auto_stained = (stain_index > 64.0 and rec["label"] in ["kagit", "karton"])
+                        is_soiled_override = (contaminant_check or auto_stained or rec.get("is_contaminated", False))
+                        if is_soiled_override:
+                            rec["arduino_cmd"] = "R"
+                            rec["category"] = "Reject / Landfill"
+                            rec["stream_match"] = None
+                            rec["tip"] = f"⚠️ CONTAMINATION OVERRIDE (OpenCV Stain Index: {stain_index}%): Grease/food residue ruins clean recycling batches. Compost soiled paper or wash thoroughly!"
+                            rec["voice_hi"] = "तेल या गंदगी पाई गई। लाल डब्बा। इसे सूखे रीसाइक्लिंग कचरे में न डालें।"
+                            rec["voice_mr"] = "तेल किंवा अन्न डाग आढळले. लाल डबा. सुक्या पुनर्वापर कचऱ्यात टाकू नका."
+                            thermal_overlay_to_show = stain_overlay
+                        elif stain_index > 50.0:
+                            thermal_overlay_to_show = stain_overlay
+                    else:
+                        rec["stain_index"] = None
+                        if rec["category"] == "Wet Compost":
+                            rec["quality_label"] = "Bio-Purity: Compost-Ready"
+                        elif rec["category"] == "E-Waste":
+                            rec["quality_label"] = "Hazard Class: WEEE Li-Ion"
                         else:
-                            if len(edge_boxes) == 0:
-                                res_low = custom_model.predict(img_array, conf=0.05, verbose=False)
-                                for box in res_low[0].boxes[:2]:
-                                    cls_id = int(box.cls[0])
-                                    label = custom_model.names[cls_id]
-                                    conf = float(box.conf[0])
-                                    xyxy = box.xyxy[0].cpu().numpy().astype(int)
-                                    edge_boxes.append((label, conf, xyxy, "Deep Sensitivity Edge Pass"))
+                            rec["quality_label"] = "Stream: Non-Recyclable Reject"
 
-                            for label, conf, xyxy, eng in edge_boxes:
-                                base_rule = SORTING_RULES.get(label, {
-                                    "name": label.capitalize(),
-                                    "category": "Dry Recyclable",
-                                    "stream_match": "Plastic",
-                                    "arduino_cmd": "B",
-                                    "resin": "GEN-REC",
-                                    "weight_g": 20,
-                                    "co2_g": 45,
-                                    "eco_pts": 15,
-                                    "scrap_price_kg": 10,
-                                    "circular_route": "Place in municipal dry recycling bin.",
-                                    "tip": "Ensure item is clean and dry."
-                                }).copy()
-                                base_rule.update({"label": label, "conf": conf, "xyxy": xyxy, "engine_name": eng})
-                                detected_records.append(base_rule)
-            else:
-                sample_key = st.session_state.active_sample
-                current_scan_id = f"sample_{sample_key}_{contaminant_check}_{voice_lang}"
-                is_new_scan = (st.session_state.last_scan_id != current_scan_id)
-                img_array, sample_label, sample_box = generate_sample_waste_card(sample_key)
-                base_rule = SORTING_RULES[sample_label].copy()
-                base_rule.update({"label": sample_label, "conf": 0.94, "xyxy": sample_box, "engine_name": f"{active_engine_name} [Sample Benchmark]"})
-                detected_records.append(base_rule)
+                    meta = BIN_META[rec["arduino_cmd"]]
+                    rec["bin"] = meta["bin"]
+                    rec["stream_enum"] = meta["stream_enum"]
+                    rec["badge_bg"] = meta["badge_bg"]
+                    rec["servo_target"] = meta["servo"]
 
-            t_elapsed_ms = max(24.0, (time.perf_counter() - t_start) * 1000.0)
+                    box_color = meta["box_rgb"]
+                    cv2.rectangle(annotated_img, (x1, y1), (x2, y2), box_color, 3)
+                    tag_text = f"{rec['name'][:24]} ({rec['conf']*100:.0f}%)"
+                    (tw, th), _ = cv2.getTextSize(tag_text, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 2)
+                    ty = max(th + 8, y1 - 6)
+                    cv2.rectangle(annotated_img, (x1, ty - th - 6), (x1 + tw + 10, ty + 4), box_color, -1)
+                    cv2.putText(annotated_img, tag_text, (x1 + 5, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
+
+                st.session_state.scan_cache[cache_key] = {
+                    "records": detected_records,
+                    "annotated_img": annotated_img,
+                    "thermal_overlay": thermal_overlay_to_show,
+                    "latency_ms": t_elapsed_ms
+                }
+
             st.session_state.last_latency_ms = t_elapsed_ms
             if detected_records:
                 st.session_state.last_engine_tier = "Gemini 2.5 Hybrid" if "Gemini" in detected_records[0]["engine_name"] else "Edge LiteRT"
-
-            annotated_img = img_array.copy()
-            for rec in detected_records:
-                x1, y1, x2, y2 = rec["xyxy"]
-                stain_index, stain_overlay = analyze_surface_contamination(img_array, rec["xyxy"])
-                rec["stain_index"] = stain_index
-
-                auto_stained = (stain_index > 64.0 and rec["label"] in ["kagit", "karton"])
-                is_soiled_override = (
-                    (contaminant_check or auto_stained or rec.get("is_contaminated", False))
-                    and rec["category"] == "Dry Recyclable"
-                )
-                if is_soiled_override:
-                    rec["arduino_cmd"] = "R"
-                    rec["category"] = "Reject / Landfill"
-                    rec["stream_match"] = None
-                    rec["tip"] = f"⚠️ CONTAMINATION OVERRIDE (OpenCV Stain Index: {stain_index}%): Grease/food residue ruins clean recycling batches. Compost soiled paper or wash thoroughly!"
-                    rec["voice_hi"] = "तेल या गंदगी पाई गई। लाल डब्बा। इसे सूखे रीसाइक्लिंग कचरे में न डालें।"
-                    rec["voice_mr"] = "तेल किंवा अन्न डाग आढळले. लाल डबा. सुक्या पुनर्वापर कचऱ्यात टाकू नका."
-                    thermal_overlay_to_show = stain_overlay
-                elif rec["label"] in ["kagit", "karton", "plastik", "bottle"] and stain_index > 50.0:
-                    thermal_overlay_to_show = stain_overlay
-
-                meta = BIN_META[rec["arduino_cmd"]]
-                rec["bin"] = meta["bin"]
-                rec["stream_enum"] = meta["stream_enum"]
-                rec["badge_bg"] = meta["badge_bg"]
-                rec["servo_target"] = meta["servo"]
-
-                box_color = (239, 68, 68) if rec["arduino_cmd"] == "R" else (16, 185, 129)
-                cv2.rectangle(annotated_img, (x1, y1), (x2, y2), box_color, 3)
-                cv2.putText(
-                    annotated_img, f"{rec['name'][:26]} ({rec['conf']*100:.0f}%)",
-                    (max(10, x1), max(28, y1 - 10)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, box_color, 2
-                )
 
             if thermal_overlay_to_show is not None:
                 im_c1, im_c2 = st.columns(2)
                 im_c1.image(annotated_img, caption=f"AI Detection ({t_elapsed_ms:.0f} ms)", use_container_width=True)
                 im_c2.image(thermal_overlay_to_show, caption="🔥 OpenCV Thermal Stain & Grease Mask", use_container_width=True)
             else:
-                st.image(annotated_img, caption=f"Bounding Box Isolation | Measured Latency: {t_elapsed_ms:.1f} ms", use_container_width=True)
+                st.image(annotated_img, caption=f"Multi-Object Isolation | Inference: {t_elapsed_ms:.0f} ms (Cached on Rerun)", use_container_width=True)
 
             if len(detected_records) == 0:
-                st.warning("No waste item detected. Adjust Edge Sensitivity or enable Hybrid Vision in the sidebar.")
+                st.warning("No waste item detected. Adjust Edge Sensitivity or test your Gemini Vision key in the sidebar.")
             else:
-                st.success(f"✅ Classified {len(detected_records)} stream(s) in {t_elapsed_ms:.1f} ms via {detected_records[0]['engine_name']}!")
+                st.success(f"✅ Classified {len(detected_records)} stream(s) in {t_elapsed_ms:.0f} ms via {detected_records[0]['engine_name']}")
 
                 if len(detected_records) >= 2:
                     batch_payout = sum((r["weight_g"] / 1000.0) * r.get("scrap_price_kg", 0) for r in detected_records)
@@ -1149,7 +1365,7 @@ with tab_scan:
                     batch_bins = [r["bin"].split()[0] for r in detected_records]
                     st.markdown(
                         f"<div class='batch-banner'>"
-                        f"<strong>🧾 Multi-Item Batch Summary ({len(detected_records)} Streams):</strong> "
+                        f"<strong>🧾 Multi-Item Batch Summary ({len(detected_records)} Items):</strong> "
                         f"Est. Scrap Payout: <strong>₹{batch_payout:.2f}</strong> • "
                         f"Carbon Offset: <strong>{batch_co2} g CO₂e</strong> • "
                         f"Bin Split: {' '.join(batch_bins)}"
@@ -1166,7 +1382,7 @@ with tab_scan:
                         st.session_state.diverted_g += rec["weight_g"]
                         st.session_state.co2_saved_g += rec["co2_g"]
                         st.session_state.eco_credits += rec["eco_pts"]
-                        st.session_state.last_actuated_bin = f"{rec['stream_enum']} [Cmd: {rec['arduino_cmd']} • 90°]"
+                        st.session_state.last_actuated_bin = f"{rec['stream_enum']} ['{rec['arduino_cmd']}' • 90°]"
                         st.session_state.last_actuated_color = rec["badge_bg"]
                         st.session_state.category_counts[rec["category"]] = st.session_state.category_counts.get(rec["category"], 0) + 1
 
@@ -1180,6 +1396,8 @@ with tab_scan:
 
                         if not arduino_dispatched:
                             trigger_arduino_cloud(rec["arduino_cmd"])
+                            st.session_state.twin_cmd = rec["arduino_cmd"]
+                            st.session_state.twin_nonce += 1
                             arduino_dispatched = True
 
                         st.session_state.audit_log.append({
@@ -1213,7 +1431,7 @@ with tab_scan:
                             unsafe_allow_html=True
                         )
                         st.caption(
-                            f"Confidence: **{rec['conf']*100:.1f}%** | OpenCV Stain Index: **{rec['stain_index']}%** | "
+                            f"Confidence: **{rec['conf']*100:.1f}%** | **{rec['quality_label']}** | "
                             f"Hardware Byte: **`'{rec['arduino_cmd']}'`** | Reward: **+{rec['eco_pts']} PTS**"
                         )
                         st.info(f"💡 **Municipal Protocol:** {rec['tip']}")
@@ -1269,11 +1487,13 @@ with tab_scan:
                                     st.link_button(f"🗺️ Navigate to {top_fac['name']}", build_maps_url(top_fac["query"]))
 
                 if is_new_scan:
-                    st.session_state.last_scan_id = current_scan_id
+                    st.session_state.last_scan_id = cache_key
                     render_iot_badge()
                     wallet_placeholder.metric("Balance Eco-Credits", f"{st.session_state.eco_credits} PTS", "+15 pts / Verified Scan")
                     if enable_voice and speech_summary:
                         speak_guidance(" ".join(speech_summary[:2]), voice_lang)
+                    # Re-render once so the Smart-Bin Digital Twin on the left animates immediately
+                    st.rerun()
 
 # ==========================================
 # PILLAR 2: RECYCLER MAP & SCRAP MARKETPLACE
@@ -1291,13 +1511,8 @@ with tab_market:
         filtered_hubs = hubs_df.copy() if selected_city == "All Cities" else hubs_df[hubs_df["city"] == selected_city].copy()
         filtered_hubs["Navigation"] = filtered_hubs["query"].apply(build_maps_url)
 
-        city_views = {
-            "Nashik": {"zoom": 11},
-            "Mumbai": {"zoom": 11},
-            "Pune": {"zoom": 11},
-            "All Cities": {"zoom": 7}
-        }
-        st.map(filtered_hubs, latitude="lat", longitude="lon", size=400, color="#10b981", zoom=city_views[selected_city]["zoom"])
+        city_views = {"Nashik": 11, "Mumbai": 11, "Pune": 11, "All Cities": 7}
+        st.map(filtered_hubs, latitude="lat", longitude="lon", size=400, color="#10b981", zoom=city_views[selected_city])
 
         st.dataframe(
             filtered_hubs[["name", "type", "city", "Navigation"]],
@@ -1459,17 +1674,22 @@ with tab_analytics:
                 mime="text/csv"
             )
 
+    # Live-Synced B2B Ward Table (updates dynamically on dispatch!)
     st.markdown("---")
     st.markdown("#### 🏢 Smart City Municipal Ward Contamination Heatmap & Fleet Dispatch (Live-Synced)")
-    st.caption("Ward 14 telemetry updates live as citizens scan items in Pillar 1:")
+    st.caption("Ward 14 updates live on every scan, and fleet dispatches update ward priorities immediately:")
 
     w14_contam = st.session_state.ward14_contam_pct
     w14_label = f"{w14_contam:.1f}% ({'Low' if w14_contam < 10 else 'Elevated'})"
+
+    def ward_priority(ward_key, default_status):
+        return st.session_state.ward_dispatches.get(ward_key, default_status)
+
     ward_telemetry = pd.DataFrame([
-        {"Ward / Zone": "Ward 14 (Nashik West) [LIVE]", "Population": 48000, "Contamination %": w14_label, "MRF Diverted (Tons)": round(st.session_state.ward14_diverted_tons, 2), "Bin Fill %": "42%", "Truck Dispatch Priority": "Normal" if w14_contam < 10 else "Audit Flagged"},
-        {"Ward / Zone": "Panchavati (Ward 3)", "Population": 62000, "Contamination %": "14.8% (Moderate)", "MRF Diverted (Tons)": 188.10, "Bin Fill %": "78%", "Truck Dispatch Priority": "Urgent"},
-        {"Ward / Zone": "CIDCO Sector 4", "Population": 54000, "Contamination %": "4.5% (Exemplary)", "MRF Diverted (Tons)": 165.20, "Bin Fill %": "35%", "Truck Dispatch Priority": "Normal"},
-        {"Ward / Zone": "Satpur MIDC Industrial", "Population": 28000, "Contamination %": "26.4% (Severe Alert)", "MRF Diverted (Tons)": 210.80, "Bin Fill %": "91%", "Truck Dispatch Priority": "Immediate"}
+        {"Ward / Zone": "Ward 14 (Nashik West) [LIVE]", "Population": 48000, "Contamination %": w14_label, "MRF Diverted (Tons)": round(st.session_state.ward14_diverted_tons, 2), "Bin Fill %": "42%", "Truck Dispatch Priority": ward_priority("Ward 14 (Nashik West)", "Normal" if w14_contam < 10 else "Audit Flagged")},
+        {"Ward / Zone": "Panchavati (Ward 3)", "Population": 62000, "Contamination %": "14.8% (Moderate)", "MRF Diverted (Tons)": 188.10, "Bin Fill %": "78%", "Truck Dispatch Priority": ward_priority("Panchavati (Ward 3)", "Urgent")},
+        {"Ward / Zone": "CIDCO Sector 4", "Population": 54000, "Contamination %": "4.5% (Exemplary)", "MRF Diverted (Tons)": 165.20, "Bin Fill %": "35%", "Truck Dispatch Priority": ward_priority("CIDCO Sector 4", "Normal")},
+        {"Ward / Zone": "Satpur MIDC Industrial", "Population": 28000, "Contamination %": "26.4% (Severe Alert)", "MRF Diverted (Tons)": 210.80, "Bin Fill %": "91%", "Truck Dispatch Priority": ward_priority("Satpur MIDC Industrial", "Immediate")}
     ])
     st.dataframe(ward_telemetry, use_container_width=True, hide_index=True)
 
@@ -1490,16 +1710,20 @@ with tab_analytics:
     with d_c3:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         if st.button("🚨 Dispatch Collection Vehicle", use_container_width=True):
+            zone_name = target_ward.split(" (")[0]
+            unit_code = fleet_unit.split("#")[-1]
+            st.session_state.ward_dispatches[zone_name] = f"🚛 Dispatched (#{unit_code} • ETA 14m)"
             st.session_state.dispatch_log.append({
                 "Dispatched At": datetime.now().strftime("%H:%M:%S"),
-                "Target Zone": target_ward.split(" (")[0],
+                "Target Zone": zone_name,
                 "Assigned Unit": fleet_unit,
                 "Route Optimization": "Saved 4.2 km • -1.8 kg CO₂e",
                 "Status": "En Route (ETA 14 mins)"
             })
-            st.success(f"Dispatched {fleet_unit}!")
+            st.rerun()
 
     if st.session_state.dispatch_log:
+        st.success(f"Active Dispatch: {st.session_state.dispatch_log[-1]['Assigned Unit']} en route to {st.session_state.dispatch_log[-1]['Target Zone']}.")
         st.dataframe(pd.DataFrame(st.session_state.dispatch_log), use_container_width=True, hide_index=True)
 
 # ==========================================
@@ -1558,10 +1782,31 @@ with tab_validation:
             if os.path.exists("confusion_matrix.png"):
                 st.image("confusion_matrix.png", caption="Confusion Matrix Across Packaging Classes", use_container_width=True)
 
-# Top 4-Column Live Metric Dashboard
-with dashboard_placeholder.container():
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("📦 Items Segregated", st.session_state.scans, "Live Session")
-    m2.metric("⚖️ Landfill Diverted", f"{st.session_state.diverted_g} g", "Source Segregated")
-    m3.metric("🌿 CO₂e Prevented", f"{st.session_state.co2_saved_g} g", "Lifecycle Offset")
-    m4.metric("🛡️ Edge Runtime", f"{st.session_state.last_latency_ms:.0f} ms" if st.session_state.last_latency_ms > 0 else "42.7 MB", st.session_state.last_engine_tier)
+# ==========================================
+# TOP GLASSMORPHIC 4-KPI BAR (ZERO CLIPPING)
+# ==========================================
+runtime_val = f"{st.session_state.last_latency_ms:.0f} ms" if st.session_state.last_latency_ms > 0 else "42.7 MB"
+dashboard_placeholder.markdown(f"""
+<div class="kpi-grid">
+    <div class="kpi-card">
+        <div class="kpi-label">📦 Items Segregated</div>
+        <div class="kpi-value">{st.session_state.scans}</div>
+        <div class="kpi-delta">Live Session</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">⚖️ Landfill Diverted</div>
+        <div class="kpi-value">{st.session_state.diverted_g} g</div>
+        <div class="kpi-delta">Source Segregated</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">🌿 CO₂e Prevented</div>
+        <div class="kpi-value">{st.session_state.co2_saved_g} g</div>
+        <div class="kpi-delta">Lifecycle Offset</div>
+    </div>
+    <div class="kpi-card">
+        <div class="kpi-label">🛡️ Edge Runtime</div>
+        <div class="kpi-value">{runtime_val}</div>
+        <div class="kpi-delta">{st.session_state.last_engine_tier}</div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
