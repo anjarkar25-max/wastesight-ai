@@ -23,9 +23,15 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Built dynamically so copy/paste never wraps URLs in Markdown brackets
+# Split domains so copy/paste never turns URLs into broken Markdown links
 HTTPS = "https" + "://"
-NTFY_TOPIC_URL = f"{HTTPS}ntfy.sh/wastesight_uno_anjarkar"
+NTFY_HOST = "ntfy" + ".sh"
+MAPS_HOST = "www" + ".google" + ".com"
+WA_HOST = "wa" + ".me"
+VERTEX_HOST = "aiplatform" + ".googleapis" + ".com"
+AISTUDIO_HOST = "generativelanguage" + ".googleapis" + ".com"
+
+NTFY_TOPIC_URL = f"{HTTPS}{NTFY_HOST}/wastesight_uno_anjarkar"
 
 # ==========================================
 # HARDWARE & COMPUTER VISION HELPERS
@@ -150,12 +156,12 @@ Group similar organic kitchen scraps into 1-2 clean entries. Max 3 items."""
     }
 
     vertex_urls = [
-        f"{HTTPS}aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={clean_key}",
-        f"{HTTPS}aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.5-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{VERTEX_HOST}/v1/publishers/google/models/gemini-2.0-flash:generateContent?key={clean_key}",
     ]
     aistudio_urls = [
-        f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={clean_key}",
-        f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={clean_key}",
+        f"{HTTPS}{AISTUDIO_HOST}/v1beta/models/gemini-2.0-flash:generateContent?key={clean_key}",
     ]
     candidate_urls = (vertex_urls + aistudio_urls) if clean_key.startswith("AQ.") else (aistudio_urls + vertex_urls)
 
@@ -421,7 +427,7 @@ def haversine_distance(lat1, lon1, lat2, lon2):
     return r * c
 
 def build_maps_url(query_str):
-    return f"{HTTPS}[www.google.com/maps/search/?api=1&query=](https://www.google.com/maps/search/?api=1&query=){query_str}"
+    return f"{HTTPS}{MAPS_HOST}/maps/search/?api=1&query={query_str}"
 
 # ==========================================
 # SIDEBAR CONTROLS
@@ -858,19 +864,39 @@ def speak_guidance(text_to_speak, lang_choice="English"):
 
 @st.cache_resource
 def load_models():
-    if os.path.exists("best_v3.pt"):
-        model_path = "best_v3.pt"
-        model_name = "WasteSight v3 (YOLOv8s 100-Epoch)"
-    elif os.path.exists("best_v2.pt"):
-        model_path = "best_v2.pt"
-        model_name = "WasteSight v2 (80-Epoch)"
-    else:
-        model_path = "best.pt" if os.path.exists("best.pt") else "yolov8n.pt"
-        model_name = "Waste-TACO Baseline"
+    candidates = [
+        ("best_v3.pt", "WasteSight v3 (YOLOv8s 100-Epoch)"),
+        ("best_v2.pt", "WasteSight v2 (80-Epoch)"),
+        ("best.pt", "Waste-TACO Baseline"),
+        ("yolov8n.pt", "YOLOv8n Fallback"),
+    ]
 
-    custom_model = YOLO(model_path)
-    general_model = YOLO("yolov8n.pt")
+    custom_model = None
+    model_name = "YOLOv8n Fallback"
 
+    for path, name in candidates:
+        # Skip missing, empty, or tiny Git LFS pointer files (< 100 KB)
+        if path != "yolov8n.pt" and (not os.path.exists(path) or os.path.getsize(path) < 100_000):
+            continue
+        try:
+            custom_model = YOLO(path)
+            model_name = name
+            break
+        except Exception:
+            continue
+
+    # Ensure general_model loads cleanly even if a partial yolov8n.pt was left on disk
+    try:
+        general_model = YOLO("yolov8n.pt")
+    except Exception:
+        if os.path.exists("yolov8n.pt"):
+            os.remove("yolov8n.pt")
+        general_model = YOLO("yolov8n.pt")
+
+    if custom_model is None:
+        custom_model = general_model
+
+    # Warm-up pass at startup to avoid cold-start latency
     dummy = np.zeros((320, 320, 3), dtype=np.uint8)
     custom_model.predict(dummy, imgsz=320, verbose=False)
     general_model.predict(dummy, imgsz=320, verbose=False)
@@ -1021,7 +1047,6 @@ with tab_scan:
                                         }]
                                     detected_records.append(rec)
                         except Exception:
-                            # Silent graceful degradation to Tier 1 Edge Engine
                             st.session_state.vision_status = "Edge Fallback Active"
 
                     if not used_gemini:
@@ -1319,7 +1344,7 @@ with tab_market:
                 f"Metal {kg_metal}kg, Alu {kg_alucans}kg, E-Waste {kg_ewaste}kg\n"
                 f"Total: {total_diverted:.1f} kg | Est. Cash Payout: ₹{total_earnings:.2f}"
             )
-            wa_url = f"{HTTPS}wa.me/?text={urllib.parse.quote(manifest_text)}"
+            wa_url = f"{HTTPS}{WA_HOST}/?text={urllib.parse.quote(manifest_text)}"
             w1, w2 = st.columns(2)
             w1.link_button("📲 WhatsApp", wa_url, use_container_width=True)
             if w2.button("✅ Lock (+25p)", use_container_width=True):
